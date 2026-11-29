@@ -369,7 +369,12 @@ function attachGlobalListeners() {
         await persist();
         state.activeView = 'overview';
         render();
-        showToast(`Restored ${state.workspace.transactions.length} transactions from backup.`);
+        const skipped = state.workspace.skippedImportRows || 0;
+        showToast(
+          skipped > 0
+            ? `Restored ${state.workspace.transactions.length} transactions; skipped ${skipped} invalid ${skipped === 1 ? 'entry' : 'entries'}.`
+            : `Restored ${state.workspace.transactions.length} transactions from backup.`
+        );
       } catch (err) {
         showToast(err.message);
       }
