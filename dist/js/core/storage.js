@@ -153,11 +153,20 @@ function mergeWithDefaults(stored) {
 
 /**
  * Serialize transactions into a clean RFC 4180 CSV string for spreadsheet export.
+ *
+ * Text cells that begin with a formula-trigger character (=, +, -, @, tab, CR)
+ * are prefixed with a single quote so Excel/Sheets cannot execute them as
+ * formulas (CSV injection from imported bank descriptions). The numeric Amount
+ * column is never prefixed.
  */
 export function exportTransactionsToCSV(transactions) {
   const headers = ['Date', 'Account', 'Merchant', 'Description', 'Category', 'Type', 'Amount'];
-  const escapeCell = (val) => {
-    const str = String(val ?? '');
+  const FORMULA_TRIGGER = /^[=+\-@\t\r]/;
+  const escapeCell = (val, { isText = true } = {}) => {
+    let str = String(val ?? '');
+    if (isText && FORMULA_TRIGGER.test(str)) {
+      str = `'${str}`;
+    }
     if (/[",\r\n]/.test(str)) {
       return `"${str.replace(/"/g, '""')}"`;
     }
@@ -169,23 +178,57 @@ export function exportTransactionsToCSV(transactions) {
     const type = tx.isTransfer ? 'Transfer' : tx.amount >= 0 ? 'Income' : 'Expense';
     lines.push(
       [
-        tx.date,
-        tx.account,
-        tx.merchant,
-        tx.description,
-        tx.category,
-        type,
-        tx.amount.toFixed(2),
-      ]
-        .map(escapeCell)
-        .join(',')
+        escapeCell(tx.date),
+        escapeCell(tx.account),
+        escapeCell(tx.merchant),
+        escapeCell(tx.description),
+        escapeCell(tx.category),
+        escapeCell(type),
+        escapeCell(tx.amount.toFixed(2), { isText: false }),
+      ].join(',')
     );
   }
   return lines.join('\r\n');
 }
 
 /**
+ * A transaction entry is only safe to keep when every field the app relies on
+ * has the expected type: string date, finite numeric amount, string merchant
+ * and string account. Anything else would crash later (e.g. tx.amount.toFixed
+ * in CSV export and analytics).
+ */
+function isValidTransactionEntry(tx) {
+  return (
+    tx !== null &&
+    typeof tx === 'object' &&
+    !Array.isArray(tx) &&
+    typeof tx.date === 'string' &&
+    tx.date.trim() !== '' &&
+    typeof tx.amount === 'number' &&
+    Number.isFinite(tx.amount) &&
+    typeof tx.merchant === 'string' &&
+    typeof tx.account === 'string'
+  );
+}
+
+function sanitizeBudgets(budgets) {
+  if (!budgets || typeof budgets !== 'object' || Array.isArray(budgets)) return {};
+  const clean = {};
+  for (const [category, value] of Object.entries(budgets)) {
+    if (typeof value === 'number' && Number.isFinite(value)) {
+      clean[category] = value;
+    }
+  }
+  return clean;
+}
+
+/**
  * Validate and parse an imported JSON backup file.
+ *
+ * Malformed transaction entries are dropped instead of crashing later; the
+ * returned workspace carries `skippedImportRows` so the caller can tell the
+ * user how many entries were rejected. `budgets` values must be finite
+ * numbers and `decisions` must be a plain object.
  */
 export function parseWorkspaceBackup(jsonText) {
   let parsed;
@@ -197,5 +240,28 @@ export function parseWorkspaceBackup(jsonText) {
   if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.transactions)) {
     throw new Error('Backup file is missing a valid transactions array.');
   }
-  return mergeWithDefaults(parsed);
+
+  const transactions = [];
+  let skippedImportRows = 0;
+  for (const tx of parsed.transactions) {
+    if (isValidTransactionEntry(tx)) {
+      transactions.push(tx);
+    } else {
+      skippedImportRows += 1;
+    }
+  }
+
+  const decisions =
+    parsed.decisions && typeof parsed.decisions === 'object' && !Array.isArray(parsed.decisions)
+      ? parsed.decisions
+      : {};
+
+  const workspace = mergeWithDefaults({
+    ...parsed,
+    transactions,
+    budgets: sanitizeBudgets(parsed.budgets),
+    decisions,
+  });
+  workspace.skippedImportRows = skippedImportRows;
+  return workspace;
 }
