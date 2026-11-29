@@ -130,3 +130,79 @@ test('CSV export, JSON backup round-trip, and XSS escaping work cleanly', () => 
 
   assert.equal(escapeHtml('<script>alert("xss")</script>'), '&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;');
 });
+
+test('CSV export neutralizes spreadsheet formula injection in text cells only', () => {
+  const rows = [
+    {
+      date: '2026-10-01',
+      account: 'Checking',
+      merchant: '=HYPERLINK("https://evil.example","x")',
+      description: '+SUM(A1:A2)',
+      category: '@Other',
+      amount: -12.5,
+      isTransfer: false,
+    },
+    {
+      date: '2026-10-02',
+      account: 'Checking',
+      merchant: '\tTAB INDENT',
+      description: 'normal purchase',
+      category: 'Dining',
+      amount: 4.25,
+      isTransfer: false,
+    },
+  ];
+  const csv = exportTransactionsToCSV(rows);
+  const lines = csv.split('\r\n');
+
+  // Text cells with formula-trigger characters get a leading single quote.
+  assert.ok(lines[1].includes("'=HYPERLINK"));
+  assert.ok(lines[1].includes("'+SUM"));
+  assert.ok(lines[1].includes("'@Other"));
+  assert.ok(lines[2].includes("'\tTAB INDENT"));
+  // The numeric Amount column is never prefixed, even for negative expenses.
+  assert.ok(lines[1].endsWith('-12.50'));
+  assert.ok(lines[2].endsWith('4.25'));
+  // Output still parses as valid RFC 4180 CSV.
+  const reparsed = parseCSV(csv);
+  assert.equal(reparsed.rows.length, 2);
+});
+
+test('Backup import validates entries and reports how many were skipped', () => {
+  const good = {
+    id: 'tx_good',
+    date: '2026-10-01',
+    account: 'Checking',
+    merchant: 'Trader Joes',
+    description: 'Groceries',
+    category: 'Groceries',
+    amount: -42.1,
+    isTransfer: false,
+  };
+  const backup = parseWorkspaceBackup(
+    JSON.stringify({
+      transactions: [
+        good,
+        { id: 'bad-1', date: '2026-10-02', merchant: 'Missing amount and account' },
+        { id: 'bad-2', date: '2026-10-03', account: 'Checking', merchant: 'Bad amount', amount: 'not-a-number' },
+        null,
+      ],
+      budgets: { Groceries: 650, Broken: 'lots' },
+      decisions: ['not', 'an', 'object'],
+    })
+  );
+  assert.equal(backup.transactions.length, 1);
+  assert.equal(backup.transactions[0].id, 'tx_good');
+  assert.equal(backup.skippedImportRows, 3);
+  assert.equal(backup.budgets.Groceries, 650);
+  assert.equal(backup.budgets.Broken, undefined);
+  assert.deepEqual(backup.decisions, {});
+
+  // A fully invalid transactions array imports as empty instead of crashing later.
+  const empty = parseWorkspaceBackup(JSON.stringify({ transactions: [{ amount: 'x' }] }));
+  assert.equal(empty.transactions.length, 0);
+  assert.equal(empty.skippedImportRows, 1);
+
+  // A non-array transactions field is still rejected outright.
+  assert.throws(() => parseWorkspaceBackup(JSON.stringify({ transactions: {} })), /transactions array/);
+});
