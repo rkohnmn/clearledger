@@ -84,13 +84,16 @@ html = html.replace(
 );
 fs.writeFileSync(path.join(DIST, 'index.html'), html, 'utf8');
 
-// 5. Copy manifest and update Service Worker precache list for dist/
+// 5. Copy manifest, swap the dev CSS files for the bundle in the Service
+// Worker precache list, and stamp the cache version from package.json
 fs.copyFileSync(path.join(SRC, 'manifest.webmanifest'), path.join(DIST, 'manifest.webmanifest'));
 let sw = fs.readFileSync(path.join(SRC, 'sw.js'), 'utf8');
 sw = sw.replace(
   /'\.\/styles\/tokens\.css',\s*'\.\/styles\/base\.css',\s*'\.\/styles\/layout\.css',\s*'\.\/styles\/components\.css',/,
   "'./styles/app.min.css',"
 );
+const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
+sw = sw.replace(/const VERSION = '[^']*';/, `const VERSION = '${pkg.version}';`);
 fs.writeFileSync(path.join(DIST, 'sw.js'), sw, 'utf8');
 execFileSync(process.execPath, ['--check', path.join(DIST, 'sw.js')], { stdio: 'pipe' });
 
