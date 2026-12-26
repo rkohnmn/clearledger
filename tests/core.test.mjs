@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { parseCSV, parseAmount, parseDate, detectDelimiter } from '../src/js/core/csv-parser.js';
-import { detectColumnMapping, normalizeRowsToTransactions } from '../src/js/core/bank-mapper.js';
+import { detectColumnMapping, normalizeRowsToTransactions, selectFreshTransactions } from '../src/js/core/bank-mapper.js';
 import { normalizeMerchant, isLikelyInternalTransfer, categorizeTransaction, applyRulesToTransactions } from '../src/js/core/categorizer.js';
 import { detectRecurringCharges, detectDuplicateCharges } from '../src/js/core/recurring-detector.js';
 import { computeAnalytics, filterTransactions } from '../src/js/core/analytics.js';
@@ -205,4 +205,112 @@ test('Backup import validates entries and reports how many were skipped', () => 
 
   // A non-array transactions field is still rejected outright.
   assert.throws(() => parseWorkspaceBackup(JSON.stringify({ transactions: {} })), /transactions array/);
+});
+
+test('Merchant normalization strips CHECKCARD trailing dates so recurring charges group', () => {
+  assert.equal(normalizeMerchant('CHECKCARD 1234 STREAMFLIX.COM 10/04'), 'Streamflix.Com');
+  assert.equal(normalizeMerchant('POS DEBIT TRADER JOE S #142 US'), 'Trader Joe S');
+});
+
+test('Card payment memos with dashes or Amex autopay wording are treated as transfers', () => {
+  assert.equal(isLikelyInternalTransfer('ONLINE PAYMENT - THANK YOU'), true);
+  assert.equal(isLikelyInternalTransfer('AUTOPAY PAYMENT'), true);
+  assert.equal(isLikelyInternalTransfer('PAYMENT RECEIVED - THANK YOU'), true);
+  assert.equal(isLikelyInternalTransfer('WHOLE FOODS MARKET'), false);
+});
+
+test('Re-import keeps extra identical charges while still skipping a full duplicate file', () => {
+  const mapping = {
+    dateCol: 'Date',
+    descriptionCol: 'Description',
+    amountCol: 'Amount',
+    debitCol: '',
+    creditCol: '',
+    categoryCol: '',
+    invertSign: false,
+  };
+  const first = normalizeRowsToTransactions(
+    [{ Date: '2026-10-05', Description: 'BLUE BOTTLE COFFEE', Amount: '-7.45' }],
+    mapping,
+    { accountName: 'Card' }
+  ).transactions;
+  const updated = normalizeRowsToTransactions(
+    [
+      { Date: '2026-10-05', Description: 'BLUE BOTTLE COFFEE', Amount: '-7.45' },
+      { Date: '2026-10-05', Description: 'BLUE BOTTLE COFFEE', Amount: '-7.45' },
+    ],
+    mapping,
+    { accountName: 'Card' }
+  ).transactions;
+
+  const added = selectFreshTransactions(first, updated);
+  assert.equal(added.fresh.length, 1);
+  assert.equal(added.duplicateCount, 1);
+
+  const replay = selectFreshTransactions([...first, ...added.fresh], updated);
+  assert.equal(replay.fresh.length, 0);
+  assert.equal(replay.duplicateCount, 2);
+});
+
+test('Deleting a custom rule recategorizes matching transactions', () => {
+  const txs = [
+    {
+      description: 'NETFLIX.COM',
+      merchant: 'Netflix.Com',
+      amount: -15.49,
+      category: 'Entertainment',
+      isTransfer: false,
+    },
+  ];
+  const restored = applyRulesToTransactions(txs, []);
+  assert.equal(restored[0].category, 'Subscriptions');
+});
+
+test('CSV export neutralizes formula injection after leading whitespace', () => {
+  const csv = exportTransactionsToCSV([
+    {
+      date: '2026-10-01',
+      account: 'Checking',
+      merchant: ' =HYPERLINK("https://evil.example","x")',
+      description: 'normal purchase',
+      category: 'Dining',
+      amount: -4.25,
+      isTransfer: false,
+    },
+  ]);
+  assert.ok(csv.includes("' =HYPERLINK"));
+});
+
+test('Backup import fills missing month/id and rejects unsafe rule or decision shapes', () => {
+  const backup = parseWorkspaceBackup(
+    JSON.stringify({
+      transactions: [
+        {
+          date: '2026-10-01',
+          account: 'Checking',
+          merchant: 'Trader Joes',
+          amount: -42.1,
+        },
+        {
+          id: 'bad-date',
+          date: 'not-a-date',
+          account: 'Checking',
+          merchant: 'Nope',
+          amount: -1,
+        },
+      ],
+      customRules: 'not-an-array',
+      decisions: { coffee: 'cancel', broken: { evil: true } },
+      isSample: 'yes',
+    })
+  );
+  assert.equal(backup.transactions.length, 1);
+  assert.equal(backup.transactions[0].month, '2026-10');
+  assert.equal(typeof backup.transactions[0].id, 'string');
+  assert.equal(backup.transactions[0].description, 'Trader Joes');
+  assert.equal(backup.transactions[0].category, 'Other');
+  assert.equal(backup.skippedImportRows, 1);
+  assert.deepEqual(backup.customRules, []);
+  assert.deepEqual(backup.decisions, { coffee: 'cancel' });
+  assert.equal(backup.isSample, false);
 });

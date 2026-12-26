@@ -212,11 +212,41 @@ export function normalizeRowsToTransactions(rows, mapping, options = {}) {
       account: accountName,
       category,
       isTransfer,
+      bankCategory: rawCategory,
       source: options.isSample ? 'sample' : 'csv',
     });
   });
 
   return { transactions, skipped };
+}
+
+/**
+ * Keep incoming rows whose fingerprint still has unused copies in `existing`.
+ * Count-aware matching lets a later statement re-import add a second identical
+ * same-day charge (a real duplicate) without treating a full re-import of the
+ * same file as new data.
+ */
+export function selectFreshTransactions(existing, incoming) {
+  const remaining = new Map();
+  for (const tx of existing) {
+    const key = tx && tx.fingerprint;
+    if (!key) continue;
+    remaining.set(key, (remaining.get(key) || 0) + 1);
+  }
+
+  const fresh = [];
+  let duplicateCount = 0;
+  for (const tx of incoming) {
+    const key = tx && tx.fingerprint;
+    const left = key ? remaining.get(key) || 0 : 0;
+    if (left > 0) {
+      remaining.set(key, left - 1);
+      duplicateCount += 1;
+    } else {
+      fresh.push(tx);
+    }
+  }
+  return { fresh, duplicateCount };
 }
 
 function hashFingerprint(str, fallbackIndex) {

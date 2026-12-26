@@ -36,7 +36,8 @@ export const CATEGORY_COLORS = {
 
 const TRANSFER_PATTERNS = [
   /\b(autopay|auto\s*pay)\b.*\b(card|chase|amex|citi|capital\s*one|discover|visa|mastercard)\b/i,
-  /\b(payment\s+thank\s+you|online\s+payment\s+thank\s+you|credit\s+card\s+payment|card\s+payment)\b/i,
+  /\b(payment\s*[-–]?\s*thank\s+you|online\s+payment(\s*[-–]?\s*thank\s+you)?|credit\s+card\s+payment|card\s+payment)\b/i,
+  /\b(autopay\s+payment|payment\s+received|mobile\s+payment)\b/i,
   /\b(transfer\s+(to|from)\s+(checking|savings|brokerage|card)|internal\s+transfer|ach\s+transfer\s+internal)\b/i,
   /\b(chase\s+credit\s+crd|amex\s+epayment|citi\s+card\s+online|capital\s+one\s+mobile\s+pmt)\b/i,
 ];
@@ -70,6 +71,7 @@ export function normalizeMerchant(rawDescription) {
     .replace(/\b(XX+\d{2,4}|\*{2,}\d{2,4})\b/g, '')
     .replace(/#\s*\d+\b/g, '')
     .replace(/\b\d{4,}\b/g, '')
+    .replace(/\s+\d{1,2}\/\d{1,2}(?:\/\d{2,4})?\s*$/g, '')
     .replace(/\s+\b(US|USA|CA|NY|PA|TX|WA|FL|IL|MA|NJ)\b\s*$/i, '')
     .replace(/\s{2,}/g, ' ')
     .replace(/^[-*:\s]+|[-*:\s]+$/g, '');
@@ -157,12 +159,14 @@ function mapBankCategory(raw) {
  * Re-apply custom categorization rules across an existing transaction array.
  */
 export function applyRulesToTransactions(transactions, customRules = []) {
+  const rules = Array.isArray(customRules) ? customRules : [];
   return transactions.map((tx) => {
-    if (tx.manualCategory) return tx;
-    if (tx.isTransfer) return { ...tx, category: 'Transfers' };
-    const matched = customRules.find((r) => {
-      const needle = (r.pattern || '').trim().toLowerCase();
-      return needle && (`${tx.description} ${tx.merchant}`).toLowerCase().includes(needle);
+    if (!tx || tx.manualCategory) return tx;
+
+    const haystack = `${tx.description || ''} ${tx.merchant || ''}`.toLowerCase();
+    const matched = rules.find((r) => {
+      const needle = (r && r.pattern ? String(r.pattern) : '').trim().toLowerCase();
+      return needle && haystack.includes(needle);
     });
     if (matched) {
       return {
@@ -171,6 +175,32 @@ export function applyRulesToTransactions(transactions, customRules = []) {
         isTransfer: matched.category === 'Transfers',
       };
     }
-    return tx;
+
+    const bankCategory = typeof tx.bankCategory === 'string' ? tx.bankCategory : '';
+    if (isLikelyInternalTransfer(tx.description || '', bankCategory)) {
+      return { ...tx, category: 'Transfers', isTransfer: true };
+    }
+
+    // No remaining custom rule matched: restore builtin / bank categorization
+    // so deleting a rule does not leave the old override in place.
+    const category = categorizeTransaction(
+      {
+        description: tx.description,
+        merchant: tx.merchant,
+        amount: tx.amount,
+        bankCategory,
+      },
+      rules
+    );
+    // Older saved rows may lack bankCategory. If builtin rules cannot name a
+    // category, keep the previously stored label instead of collapsing to Other.
+    if (category === 'Other' && tx.category && tx.category !== 'Other' && !bankCategory) {
+      return { ...tx, isTransfer: false };
+    }
+    return {
+      ...tx,
+      category,
+      isTransfer: category === 'Transfers',
+    };
   });
 }
