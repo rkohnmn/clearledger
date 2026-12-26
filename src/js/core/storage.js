@@ -143,11 +143,21 @@ function mergeWithDefaults(stored) {
   if (!stored || typeof stored !== 'object') {
     return structuredClone(DEFAULT_WORKSPACE);
   }
+  const preferences =
+    stored.preferences && typeof stored.preferences === 'object' && !Array.isArray(stored.preferences)
+      ? stored.preferences
+      : {};
   return {
     ...structuredClone(DEFAULT_WORKSPACE),
     ...stored,
-    budgets: { ...DEFAULT_WORKSPACE.budgets, ...(stored.budgets || {}) },
-    preferences: { ...DEFAULT_WORKSPACE.preferences, ...(stored.preferences || {}) },
+    isSample: stored.isSample === true,
+    transactions: Array.isArray(stored.transactions)
+      ? stored.transactions.map((tx, index) => normalizeImportedTransaction(tx, index)).filter(Boolean)
+      : [],
+    customRules: sanitizeCustomRules(stored.customRules),
+    decisions: sanitizeDecisions(stored.decisions),
+    budgets: { ...DEFAULT_WORKSPACE.budgets, ...sanitizeBudgets(stored.budgets) },
+    preferences: { ...DEFAULT_WORKSPACE.preferences, ...preferences },
   };
 }
 
@@ -161,7 +171,7 @@ function mergeWithDefaults(stored) {
  */
 export function exportTransactionsToCSV(transactions) {
   const headers = ['Date', 'Account', 'Merchant', 'Description', 'Category', 'Type', 'Amount'];
-  const FORMULA_TRIGGER = /^[=+\-@\t\r]/;
+  const FORMULA_TRIGGER = /^[\s]*[=+\-@\t\r]/;
   const escapeCell = (val, { isText = true } = {}) => {
     let str = String(val ?? '');
     if (isText && FORMULA_TRIGGER.test(str)) {
@@ -193,22 +203,50 @@ export function exportTransactionsToCSV(transactions) {
 
 /**
  * A transaction entry is only safe to keep when every field the app relies on
- * has the expected type: string date, finite numeric amount, string merchant
+ * has the expected type: ISO date, finite numeric amount, string merchant
  * and string account. Anything else would crash later (e.g. tx.amount.toFixed
  * in CSV export and analytics).
  */
+function isISODate(value) {
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const year = Number(value.slice(0, 4));
+  const month = Number(value.slice(5, 7));
+  const day = Number(value.slice(8, 10));
+  const probe = new Date(Date.UTC(year, month - 1, day));
+  return (
+    probe.getUTCFullYear() === year &&
+    probe.getUTCMonth() === month - 1 &&
+    probe.getUTCDate() === day
+  );
+}
+
 function isValidTransactionEntry(tx) {
   return (
     tx !== null &&
     typeof tx === 'object' &&
     !Array.isArray(tx) &&
-    typeof tx.date === 'string' &&
-    tx.date.trim() !== '' &&
+    isISODate(tx.date) &&
     typeof tx.amount === 'number' &&
     Number.isFinite(tx.amount) &&
     typeof tx.merchant === 'string' &&
     typeof tx.account === 'string'
   );
+}
+
+function normalizeImportedTransaction(tx, index) {
+  if (!isValidTransactionEntry(tx)) return null;
+  const month =
+    typeof tx.month === 'string' && /^\d{4}-\d{2}$/.test(tx.month) ? tx.month : tx.date.slice(0, 7);
+  return {
+    ...tx,
+    id: typeof tx.id === 'string' && tx.id.trim() ? tx.id : `tx_import_${index.toString(36)}`,
+    date: tx.date,
+    month,
+    description: typeof tx.description === 'string' ? tx.description : tx.merchant,
+    category: typeof tx.category === 'string' && tx.category.trim() ? tx.category : 'Other',
+    isTransfer: Boolean(tx.isTransfer),
+    bankCategory: typeof tx.bankCategory === 'string' ? tx.bankCategory : '',
+  };
 }
 
 function sanitizeBudgets(budgets) {
@@ -217,6 +255,28 @@ function sanitizeBudgets(budgets) {
   for (const [category, value] of Object.entries(budgets)) {
     if (typeof value === 'number' && Number.isFinite(value)) {
       clean[category] = value;
+    }
+  }
+  return clean;
+}
+
+function sanitizeCustomRules(rules) {
+  if (!Array.isArray(rules)) return [];
+  return rules
+    .filter((rule) => rule && typeof rule === 'object' && !Array.isArray(rule))
+    .map((rule) => ({
+      pattern: typeof rule.pattern === 'string' ? rule.pattern : '',
+      category: typeof rule.category === 'string' ? rule.category : '',
+    }))
+    .filter((rule) => rule.pattern.trim() && rule.category.trim());
+}
+
+function sanitizeDecisions(decisions) {
+  if (!decisions || typeof decisions !== 'object' || Array.isArray(decisions)) return {};
+  const clean = {};
+  for (const [key, value] of Object.entries(decisions)) {
+    if (value === 'keep' || value === 'review' || value === 'cancel') {
+      clean[key] = value;
     }
   }
   return clean;
@@ -243,24 +303,22 @@ export function parseWorkspaceBackup(jsonText) {
 
   const transactions = [];
   let skippedImportRows = 0;
-  for (const tx of parsed.transactions) {
-    if (isValidTransactionEntry(tx)) {
-      transactions.push(tx);
+  parsed.transactions.forEach((tx, index) => {
+    const normalized = normalizeImportedTransaction(tx, index);
+    if (normalized) {
+      transactions.push(normalized);
     } else {
       skippedImportRows += 1;
     }
-  }
-
-  const decisions =
-    parsed.decisions && typeof parsed.decisions === 'object' && !Array.isArray(parsed.decisions)
-      ? parsed.decisions
-      : {};
+  });
 
   const workspace = mergeWithDefaults({
     ...parsed,
     transactions,
+    customRules: sanitizeCustomRules(parsed.customRules),
     budgets: sanitizeBudgets(parsed.budgets),
-    decisions,
+    decisions: sanitizeDecisions(parsed.decisions),
+    isSample: parsed.isSample === true,
   });
   workspace.skippedImportRows = skippedImportRows;
   return workspace;

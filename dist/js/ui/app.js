@@ -5,7 +5,7 @@
  */
 
 import { parseCSV } from '../core/csv-parser.js';
-import { detectColumnMapping, normalizeRowsToTransactions } from '../core/bank-mapper.js';
+import { detectColumnMapping, normalizeRowsToTransactions, selectFreshTransactions } from '../core/bank-mapper.js';
 import { applyRulesToTransactions } from '../core/categorizer.js';
 import { computeAnalytics } from '../core/analytics.js';
 import {
@@ -216,6 +216,8 @@ async function handleCSVFile(file) {
 
 async function commitPendingImport() {
   if (!state.pendingImport) return;
+  const accountInput = document.getElementById('map-account');
+  if (accountInput) state.pendingImport.accountName = accountInput.value;
   const { parsed, mapping, accountName } = state.pendingImport;
   const { transactions, skipped } = normalizeRowsToTransactions(parsed.rows, mapping, {
     accountName,
@@ -230,9 +232,7 @@ async function commitPendingImport() {
 
   // Replace sample data automatically if user imports their first real CSV
   const baseList = state.workspace.isSample ? [] : state.workspace.transactions;
-  const existingKeys = new Set(baseList.map((tx) => tx.fingerprint));
-  const fresh = transactions.filter((tx) => !existingKeys.has(tx.fingerprint));
-  const duplicateCount = transactions.length - fresh.length;
+  const { fresh, duplicateCount } = selectFreshTransactions(baseList, transactions);
 
   state.workspace.transactions = [...fresh, ...baseList].sort((a, b) => b.date.localeCompare(a.date));
   state.workspace.isSample = false;
@@ -321,7 +321,18 @@ function attachGlobalListeners() {
       const tx = state.workspace.transactions.find((t) => t.id === id);
       if (tx) {
         tx.isTransfer = !tx.isTransfer;
-        tx.category = tx.isTransfer ? 'Transfers' : 'Other';
+        tx.manualCategory = true;
+        if (tx.isTransfer) {
+          tx.category = 'Transfers';
+        } else {
+          const [restored] = applyRulesToTransactions(
+            [{ ...tx, manualCategory: false, isTransfer: false }],
+            state.workspace.customRules
+          );
+          tx.category = restored.category;
+          tx.isTransfer = restored.isTransfer;
+          tx.manualCategory = true;
+        }
         await persist();
         render();
       }
@@ -332,6 +343,10 @@ function attachGlobalListeners() {
       const idx = Number(target.dataset.ruleIndex);
       if (Number.isInteger(idx)) {
         state.workspace.customRules.splice(idx, 1);
+        state.workspace.transactions = applyRulesToTransactions(
+          state.workspace.transactions,
+          state.workspace.customRules
+        );
         await persist();
         render();
         showToast('Rule removed.');
@@ -391,6 +406,7 @@ function attachGlobalListeners() {
       const key = el.dataset.mapperField;
       if (key === 'accountName') {
         state.pendingImport.accountName = el.value;
+        return;
       } else if (key === 'invertSign') {
         state.pendingImport.mapping.invertSign = el.checked;
       } else {
@@ -440,6 +456,10 @@ function attachGlobalListeners() {
         refreshed.focus();
         refreshed.setSelectionRange(refreshed.value.length, refreshed.value.length);
       }
+      return;
+    }
+    if (el.dataset.mapperField === 'accountName' && state.pendingImport) {
+      state.pendingImport.accountName = el.value;
     }
   });
 

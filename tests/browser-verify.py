@@ -6,6 +6,7 @@ using Chrome DevTools Protocol (CDP) over Python stdlib sockets.
 import base64
 import json
 import os
+import shutil
 import socket
 import struct
 import subprocess
@@ -102,6 +103,25 @@ class SimpleWS:
         self.sock.close()
 
 
+def find_chrome():
+    env_path = os.environ.get("CHROME_PATH") or os.environ.get("CHROMIUM_PATH")
+    candidates = [
+        env_path,
+        "/usr/bin/chromium",
+        "/usr/bin/chromium-browser",
+        "/usr/bin/google-chrome",
+        "/usr/local/bin/google-chrome",
+        shutil.which("chromium"),
+        shutil.which("chromium-browser"),
+        shutil.which("google-chrome"),
+        shutil.which("google-chrome-stable"),
+    ]
+    for candidate in candidates:
+        if candidate and os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    raise RuntimeError("No Chromium/Chrome binary found. Set CHROME_PATH to the browser executable.")
+
+
 def wait_for_url(url, timeout=10):
     deadline = time.time() + timeout
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -127,7 +147,7 @@ def main():
     )
     chrome = subprocess.Popen(
         [
-            "/usr/bin/chromium",
+            find_chrome(),
             "--headless=new",
             "--no-sandbox",
             "--disable-gpu",
